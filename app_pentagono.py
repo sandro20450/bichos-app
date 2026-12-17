@@ -2,12 +2,18 @@ import streamlit as st
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
-from datetime import date
+from datetime import date, timedelta
+from concurrent.futures import ThreadPoolExecutor
 import re
 import math
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 from itertools import combinations
+
+try:
+    import pentagono_coleta as coleta
+except Exception:
+    coleta = None
 
 # =============================================================================
 # --- 1. CONFIGURAÇÕES E CSS DE GLASSMORPHISM (V65.51) ---
@@ -88,8 +94,9 @@ def conectar_sheets():
         return gspread.authorize(creds).open("CentralBichos")
     except: return None
 
-@st.cache_data(ttl=600, show_spinner=False)
-def carregar_dados_em_memoria(banca_nome):
+FONTE_DADOS = {}
+
+def _carregar_planilha(banca_nome):
     sh = conectar_sheets()
     if not sh: return pd.DataFrame()
     try:
@@ -103,12 +110,84 @@ def carregar_dados_em_memoria(banca_nome):
         return df
     except: return pd.DataFrame()
 
+def _conectar_coleta():
+    try:
+        return coleta.conectar()
+    except Exception:
+        coleta.DB = "/tmp/pentagono.db"  # Streamlit Cloud: filesystem do repo pode ser somente leitura
+        return coleta.conectar()
+
+def _baixar_pagina(url):
+    try:
+        return coleta.baixar(url)
+    except Exception:
+        res = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=25)
+        res.raise_for_status()
+        return res.text
+
+def _buscar_dia(banca_nome, dia):
+    try:
+        html = _baixar_pagina(coleta.BANCAS[banca_nome]["url"].format(data=dia.isoformat()))
+        return dia, coleta.extrair(html)
+    except Exception:
+        return dia, {}
+
+def _garantir_base_coleta(con, banca_nome, dias_backfill=180):
+    hoje = coleta.hoje_local()
+    total, mais_antiga = con.execute(
+        "SELECT COUNT(*), MIN(data) FROM resultados WHERE banca=?", (banca_nome,)).fetchone()
+    if total < 200 or not mais_antiga or mais_antiga > (hoje - timedelta(days=150)).isoformat():
+        completos = {r[0] for r in con.execute(
+            "SELECT data FROM resultados WHERE banca=? GROUP BY data HAVING COUNT(*) >= ?",
+            (banca_nome, len(coleta.BANCAS[banca_nome]["horarios"])))}
+        faltantes = [hoje - timedelta(days=i) for i in range(dias_backfill, 1, -1)
+                     if (hoje - timedelta(days=i)).isoformat() not in completos]
+        if faltantes:  # primeira carga: backfill do histórico (o spinner vem do cache_data)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for dia, achados in pool.map(lambda d: _buscar_dia(banca_nome, d), faltantes):
+                    for horario, premios in achados.items():
+                        con.execute("INSERT OR IGNORE INTO resultados VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (banca_nome, dia.isoformat(), horario, *premios,
+                                     coleta.agora_local().isoformat(timespec="seconds")))
+            con.commit()
+    for dia in [hoje - timedelta(days=1), hoje]:
+        try:
+            coleta.coletar_dia(con, banca_nome, dia)
+        except Exception:
+            pass
+
+def _carregar_coleta(banca_nome):
+    con = _conectar_coleta()
+    try:
+        _garantir_base_coleta(con, banca_nome)
+        linhas = coleta.historico(con, banca_nome)
+    finally:
+        con.close()
+    if not linhas: return pd.DataFrame()
+    return pd.DataFrame(linhas, columns=["Data", "Sorteio", "P1", "P2", "P3", "P4", "P5"])
+
+@st.cache_data(ttl=600, show_spinner="Carregando dados (coleta automática; na primeira vez busca o histórico)...")
+def carregar_dados_em_memoria(banca_nome):
+    # Tradicional suspensa: continua só pela planilha. As demais vêm da coleta
+    # automática (Resultado Fácil); a planilha CentralBichos é só fallback.
+    if coleta is not None and banca_nome in coleta.BANCAS:
+        try:
+            df = _carregar_coleta(banca_nome)
+            if not df.empty:
+                FONTE_DADOS[banca_nome] = "COLETA AUTOMÁTICA (Resultado Fácil)"
+                return df
+        except Exception:
+            pass
+    FONTE_DADOS[banca_nome] = "PLANILHA CentralBichos" + (" (fallback)" if banca_nome != "Tradicional" else "")
+    return _carregar_planilha(banca_nome)
+
 def exibir_banner_sorteio(df, banca):
     if not df.empty:
-        ult_nome = str(df.iloc[-1]["Sorteio"])
+        ult_nome = f"{df.iloc[-1]['Data']} às {df.iloc[-1]['Sorteio']}"
+        fonte = FONTE_DADOS.get(banca, "COLETA AUTOMÁTICA (Resultado Fácil)" if banca != "Tradicional" else "PLANILHA CentralBichos")
         st.markdown(f"""
         <div style="background: rgba(0, 255, 0, 0.05); backdrop-filter: blur(5px); border: 1px solid rgba(0, 255, 0, 0.2); padding: 12px; border-radius: 8px; text-align: center; margin-bottom: 20px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);">
-            <span style='color: #4CAF50; font-size: 11px; font-weight: bold;'>📡 ÚLTIMA ATUALIZAÇÃO LIDA DA PLANILHA:</span><br>
+            <span style='color: #4CAF50; font-size: 11px; font-weight: bold;'>📡 ÚLTIMA ATUALIZAÇÃO — {fonte}:</span><br>
             <span style='color: white; font-size: 18px; font-weight: bold; text-shadow: 0 0 5px rgba(255,255,255,0.5);'>{banca} - {ult_nome}</span>
         </div>
         """, unsafe_allow_html=True)
@@ -330,6 +409,24 @@ def deduplicar_alvos(lista):
     return resultado
 
 def extrair_dia(banca, data_alvo):
+    if coleta is not None and banca in coleta.BANCAS:
+        try:
+            _, achados = _buscar_dia(banca, data_alvo)
+            resultados = [[data_alvo.strftime('%Y-%m-%d'), horario, *premios]
+                          for horario, premios in sorted(achados.items())]
+            if resultados:  # grava também na base local da coleta
+                try:
+                    con = _conectar_coleta()
+                    for linha in resultados:
+                        con.execute("INSERT OR IGNORE INTO resultados VALUES (?,?,?,?,?,?,?,?,?)",
+                                    (banca, linha[0], linha[1], *linha[2:7],
+                                     coleta.agora_local().isoformat(timespec="seconds")))
+                    con.commit(); con.close()
+                except Exception:
+                    pass
+            return resultados
+        except Exception:
+            return []
     url = f"{BANCAS_CONFIG[banca]}{data_alvo.strftime('%Y-%m-%d')}"
     try:
         res = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
